@@ -6,9 +6,15 @@
     Copies SharePoint Online sites from the Dream Center tenant into the Hope Center
     tenant, landing everything under a "DreamCenter" site family:
 
-        https://dreamcenter.sharepoint.com                 -> https://hopecenter.sharepoint.com/sites/DreamCenter
-        https://dreamcenter.sharepoint.com/sites/Finance   -> https://hopecenter.sharepoint.com/sites/DreamCenter-Finance
-        https://dreamcenter.sharepoint.com/sites/HR        -> https://hopecenter.sharepoint.com/sites/DreamCenter-HR
+        https://dreamcenter.sharepoint.com                 -> https://aro365827879.sharepoint.com/sites/DreamCenter
+        https://dreamcenter.sharepoint.com/sites/Finance   -> https://aro365827879.sharepoint.com/sites/DreamCenter-Finance
+        https://dreamcenter.sharepoint.com/sites/HR        -> https://aro365827879.sharepoint.com/sites/DreamCenter-HR
+
+    or, with -ConsolidateIntoOneSite, everything inside the ONE existing
+    https://aro365827879.sharepoint.com/sites/DreamCenter site, where each extra
+    source site becomes a set of libraries prefixed with its name:
+
+        /sites/Finance  "Documents"  ->  /sites/DreamCenter  "Finance - Documents"  (url FinanceDocuments)
 
     The script is built to be run MANY times. Every pass is a delta pass:
       - new files are copied
@@ -49,7 +55,7 @@
     Source tenant short name, e.g. 'dreamcenter' for dreamcenter.sharepoint.com.
 
 .PARAMETER TargetTenant
-    Target tenant short name, e.g. 'hopecenter' for hopecenter.sharepoint.com.
+    Target tenant short name. Hope Center is 'aro365827879' (aro365827879.sharepoint.com).
 
 .PARAMETER TargetPrefix
     Site name prefix used in the target tenant. Default 'DreamCenter'. The source
@@ -79,6 +85,12 @@
     no longer exist at the source. Only touches items present in the state file,
     never content that was created directly in the target.
 
+.PARAMETER ConsolidateIntoOneSite
+    Land every source site inside /sites/<TargetPrefix> instead of creating one
+    target site per source site. Libraries from non-root source sites are created
+    as "<SourceSiteName> - <Library>". The LibraryPrefix column in SiteMap.csv
+    controls the prefix and can be edited after -Discover.
+
 .PARAMETER AssociateWithHub
     Register /sites/<TargetPrefix> as a hub site and associate every other migrated
     site with it, so the DreamCenter sites share navigation in Hope Center.
@@ -96,22 +108,26 @@
 .EXAMPLE
     # One-time app registration in each tenant (prompts for the tenant admin):
     Register-PnPEntraIDAppForInteractiveLogin -ApplicationName 'SPO Migration' -Tenant dreamcenter.onmicrosoft.com -Interactive
-    Register-PnPEntraIDAppForInteractiveLogin -ApplicationName 'SPO Migration' -Tenant hopecenter.onmicrosoft.com  -Interactive
+    Register-PnPEntraIDAppForInteractiveLogin -ApplicationName 'SPO Migration' -Tenant aro365827879.onmicrosoft.com  -Interactive
 
     # Discover
-    .\Migrate-SharePointTenant.ps1 -SourceTenant dreamcenter -TargetTenant hopecenter `
+    .\Migrate-SharePointTenant.ps1 -SourceTenant dreamcenter -TargetTenant aro365827879 `
         -SourceClientId <guid> -TargetClientId <guid> -Discover
 
     # Seed pass
-    .\Migrate-SharePointTenant.ps1 -SourceTenant dreamcenter -TargetTenant hopecenter `
+    .\Migrate-SharePointTenant.ps1 -SourceTenant dreamcenter -TargetTenant aro365827879 `
         -SourceClientId <guid> -TargetClientId <guid> -CreateMissingSites -IncludeLists
 
     # Delta pass (run as many times as you like)
-    .\Migrate-SharePointTenant.ps1 -SourceTenant dreamcenter -TargetTenant hopecenter `
+    .\Migrate-SharePointTenant.ps1 -SourceTenant dreamcenter -TargetTenant aro365827879 `
         -SourceClientId <guid> -TargetClientId <guid> -IncludeLists
 
+    # Everything into the ONE existing /sites/DreamCenter site in Hope Center
+    .\Migrate-SharePointTenant.ps1 -SourceTenant dreamcenter -TargetTenant aro365827879 `
+        -SourceClientId <guid> -TargetClientId <guid> -ConsolidateIntoOneSite -IncludeLists
+
     # Final cutover pass
-    .\Migrate-SharePointTenant.ps1 -SourceTenant dreamcenter -TargetTenant hopecenter `
+    .\Migrate-SharePointTenant.ps1 -SourceTenant dreamcenter -TargetTenant aro365827879 `
         -SourceClientId <guid> -TargetClientId <guid> -IncludeLists -MirrorDeletes
 
 .NOTES
@@ -193,6 +209,7 @@ param(
     [switch] $CreateMissingSites,
     [switch] $IncludeLists,
     [switch] $MirrorDeletes,
+    [switch] $ConsolidateIntoOneSite,
     [switch] $AssociateWithHub,
     [switch] $DryRun
 )
@@ -420,13 +437,22 @@ function Get-TargetUrlForSource {
     param([string] $SourceUrl)
     $u = [uri] $SourceUrl
     $path = $u.AbsolutePath.TrimEnd('/')
-    if ([string]::IsNullOrEmpty($path)) {
+    if ([string]::IsNullOrEmpty($path) -or $ConsolidateIntoOneSite) {
         return "$script:TargetRoot/sites/$TargetPrefix"
     }
     # /sites/Finance -> Finance ; /teams/HR -> HR ; /Finance (root subsite) -> Finance
     $leaf = ($path -split '/')[-1]
     $leaf = ($leaf -replace '[^A-Za-z0-9_-]', '')
     return "$script:TargetRoot/sites/$TargetPrefix-$leaf"
+}
+
+function Get-LibraryPrefixForSource {
+    # Empty for the source root site, otherwise the site's URL leaf (e.g. 'Finance')
+    param([string] $SourceUrl)
+    if (-not $ConsolidateIntoOneSite) { return '' }
+    $path = ([uri] $SourceUrl).AbsolutePath.TrimEnd('/')
+    if ([string]::IsNullOrEmpty($path)) { return '' }
+    return (($path -split '/')[-1] -replace '[^A-Za-z0-9_ -]', '')
 }
 
 function New-SiteMap {
@@ -447,6 +473,7 @@ function New-SiteMap {
             Include       = 'Yes'
             SourceUrl     = $s.Url.TrimEnd('/')
             TargetUrl     = Get-TargetUrlForSource -SourceUrl $s.Url
+            LibraryPrefix = Get-LibraryPrefixForSource -SourceUrl $s.Url
             SourceTitle   = $s.Title
             Template      = $s.Template
             StorageMB     = $s.StorageUsageCurrent
@@ -464,6 +491,7 @@ function New-SiteMap {
             if ($e) {
                 $r.Include   = $e.Include
                 $r.TargetUrl = $e.TargetUrl
+                if ($e.PSObject.Properties['LibraryPrefix']) { $r.LibraryPrefix = $e.LibraryPrefix }
             }
         }
         Copy-Item $SiteMapPath "$SiteMapPath.$RunStamp.bak" -Force
@@ -536,7 +564,7 @@ function Convert-UpnDomain {
             return ($Upn -replace "@$([regex]::Escape($pair[0]))$", "@$($pair[1])")
         }
     }
-    # default: dreamcenter.onmicrosoft.com -> hopecenter.onmicrosoft.com
+    # default: dreamcenter.onmicrosoft.com -> aro365827879.onmicrosoft.com
     if ($Upn -like "*@$SourceTenant.onmicrosoft.com") {
         return $Upn -replace "@$SourceTenant\.onmicrosoft\.com$", "@$TargetTenant.onmicrosoft.com"
     }
@@ -720,33 +748,41 @@ function Ensure-TargetList {
       versioning and custom fields) when needed. Returns $null in DryRun when the
       list would need to be created.
     #>
-    param($SourceList, $SourceConnection, $TargetConnection, [string] $TargetSiteUrl)
+    param($SourceList, $SourceConnection, $TargetConnection, [string] $TargetSiteUrl, [string] $LibraryPrefix = '')
 
-    $target = Get-PnPList -Identity $SourceList.Title -Connection $TargetConnection -Includes RootFolder, Fields, EnableVersioning, ForceCheckout -ErrorAction SilentlyContinue
+    # Target naming: identical to source unless this site is being consolidated
+    # into a shared site, in which case the library gets a "<Site> - " prefix.
+    $targetTitle = $SourceList.Title
+    $targetLeaf  = $SourceList.RootFolder.Name
+    if ($LibraryPrefix) {
+        $targetTitle = "$LibraryPrefix - $($SourceList.Title)"
+        $targetLeaf  = (($LibraryPrefix -replace '[^A-Za-z0-9_-]', '') + ($SourceList.RootFolder.Name -replace '[^A-Za-z0-9_-]', ''))
+    }
+
+    $target = Get-PnPList -Identity $targetTitle -Connection $TargetConnection -Includes RootFolder, Fields, EnableVersioning, ForceCheckout -ErrorAction SilentlyContinue
     if (-not $target) {
         # Try by URL leaf (e.g. "Shared Documents" title may differ from "Documents")
-        $leaf = $SourceList.RootFolder.Name
         $target = Get-PnPList -Connection $TargetConnection -Includes RootFolder, Fields, EnableVersioning, ForceCheckout |
-            Where-Object { $_.RootFolder.Name -eq $leaf } | Select-Object -First 1
+            Where-Object { $_.RootFolder.Name -eq $targetLeaf } | Select-Object -First 1
     }
 
     if (-not $target) {
         if ($DryRun) {
-            Write-Log "Would create list '$($SourceList.Title)' (template $($SourceList.BaseTemplate)) in $TargetSiteUrl" 'DRY'
+            Write-Log "Would create list '$targetTitle' (template $($SourceList.BaseTemplate)) in $TargetSiteUrl" 'DRY'
             return $null
         }
         $template = [Microsoft.SharePoint.Client.ListTemplateType] $SourceList.BaseTemplate
-        Write-Log "Creating list '$($SourceList.Title)' ($template) in $TargetSiteUrl"
+        Write-Log "Creating list '$targetTitle' ($template, url $targetLeaf) in $TargetSiteUrl"
         $p = @{
-            Title      = $SourceList.Title
+            Title      = $targetTitle
             Template   = $template
-            Url        = $SourceList.RootFolder.Name
+            Url        = $targetLeaf
             Connection = $TargetConnection
         }
         if ($SourceList.OnQuickLaunch) { $p.OnQuickLaunch = $true }
-        Invoke-WithRetry -What "create list $($SourceList.Title)" -Script { New-PnPList @p } | Out-Null
-        $target = Get-PnPList -Identity $SourceList.Title -Connection $TargetConnection -Includes RootFolder, Fields, EnableVersioning, ForceCheckout
-        Write-Report -Site $TargetSiteUrl -List $SourceList.Title -Item $SourceList.Title -Action Created -Detail "List template $template"
+        Invoke-WithRetry -What "create list $targetTitle" -Script { New-PnPList @p } | Out-Null
+        $target = Get-PnPList -Identity $targetTitle -Connection $TargetConnection -Includes RootFolder, Fields, EnableVersioning, ForceCheckout
+        Write-Report -Site $TargetSiteUrl -List $SourceList.Title -Item $targetTitle -Action Created -Detail "List template $template"
     }
 
     if ($DryRun) { return $target }
@@ -1206,6 +1242,9 @@ function Sync-Site {
 
     $sourceUrl = $Map.SourceUrl.TrimEnd('/')
     $targetUrl = $Map.TargetUrl.TrimEnd('/')
+    $libPrefix = ''
+    if ($Map.PSObject.Properties['LibraryPrefix']) { $libPrefix = [string] $Map.LibraryPrefix }
+    elseif ($ConsolidateIntoOneSite) { $libPrefix = Get-LibraryPrefixForSource -SourceUrl $sourceUrl }
     Write-Log ('=' * 78)
     Write-Log "SITE  $sourceUrl  ->  $targetUrl"
     Write-Log ('=' * 78)
@@ -1231,7 +1270,7 @@ function Sync-Site {
         $targetList = $null
         if ($tgtConn) {
             try {
-                $targetList = Ensure-TargetList -SourceList $list -SourceConnection $srcConn -TargetConnection $tgtConn -TargetSiteUrl $targetUrl
+                $targetList = Ensure-TargetList -SourceList $list -SourceConnection $srcConn -TargetConnection $tgtConn -TargetSiteUrl $targetUrl -LibraryPrefix $libPrefix
             }
             catch {
                 Write-Log "Could not prepare target list '$($list.Title)': $($_.Exception.Message)" 'ERROR'
@@ -1288,7 +1327,7 @@ function Sync-Site {
 # --------------------------------------------------------------------------- #
 
 Write-Log "SharePoint tenant migration  $script:SourceRoot  ->  $script:TargetRoot/sites/$TargetPrefix*"
-Write-Log "Mode: $(if ($Discover) { 'DISCOVER' } elseif ($DryRun) { 'DRY RUN' } else { 'MIGRATE' })   Auth: $AuthMode   IncludeLists: $IncludeLists   MirrorDeletes: $MirrorDeletes"
+Write-Log "Mode: $(if ($Discover) { 'DISCOVER' } elseif ($DryRun) { 'DRY RUN' } else { 'MIGRATE' })   Auth: $AuthMode   IncludeLists: $IncludeLists   MirrorDeletes: $MirrorDeletes   Consolidate: $ConsolidateIntoOneSite"
 Write-Log "Log: $script:LogFile"
 
 if ($AuthMode -eq 'Credentials') {
