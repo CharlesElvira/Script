@@ -6,9 +6,9 @@
     Copies SharePoint Online sites from the Dream Center tenant into the Hope Center
     tenant, landing everything under a "DreamCenter" site family:
 
-        https://dreamcenter.sharepoint.com                 -> https://aro365827879.sharepoint.com/sites/DreamCenter
-        https://dreamcenter.sharepoint.com/sites/Finance   -> https://aro365827879.sharepoint.com/sites/DreamCenter-Finance
-        https://dreamcenter.sharepoint.com/sites/HR        -> https://aro365827879.sharepoint.com/sites/DreamCenter-HR
+        https://netorg15972421.sharepoint.com                 -> https://aro365827879.sharepoint.com/sites/DreamCenter
+        https://netorg15972421.sharepoint.com/sites/Finance   -> https://aro365827879.sharepoint.com/sites/DreamCenter-Finance
+        https://netorg15972421.sharepoint.com/sites/HR        -> https://aro365827879.sharepoint.com/sites/DreamCenter-HR
 
     or, with -ConsolidateIntoOneSite, everything inside the ONE existing
     https://aro365827879.sharepoint.com/sites/DreamCenter site, where each extra
@@ -52,7 +52,7 @@
          run the final pass with -MirrorDeletes, then point users at the new URLs.
 
 .PARAMETER SourceTenant
-    Source tenant short name, e.g. 'dreamcenter' for dreamcenter.sharepoint.com.
+    Source tenant short name. Dream Center is 'netorg15972421' (netorg15972421.sharepoint.com, root site "Dream Center Staff").
 
 .PARAMETER TargetTenant
     Target tenant short name. Hope Center is 'aro365827879' (aro365827879.sharepoint.com).
@@ -107,27 +107,27 @@
 
 .EXAMPLE
     # One-time app registration in each tenant (prompts for the tenant admin):
-    Register-PnPEntraIDAppForInteractiveLogin -ApplicationName 'SPO Migration' -Tenant dreamcenter.onmicrosoft.com -Interactive
+    Register-PnPEntraIDAppForInteractiveLogin -ApplicationName 'SPO Migration' -Tenant netorg15972421.onmicrosoft.com -Interactive
     Register-PnPEntraIDAppForInteractiveLogin -ApplicationName 'SPO Migration' -Tenant aro365827879.onmicrosoft.com  -Interactive
 
     # Discover
-    .\Migrate-SharePointTenant.ps1 -SourceTenant dreamcenter -TargetTenant aro365827879 `
+    .\Migrate-SharePointTenant.ps1 -SourceTenant netorg15972421 -TargetTenant aro365827879 `
         -SourceClientId <guid> -TargetClientId <guid> -Discover
 
     # Seed pass
-    .\Migrate-SharePointTenant.ps1 -SourceTenant dreamcenter -TargetTenant aro365827879 `
+    .\Migrate-SharePointTenant.ps1 -SourceTenant netorg15972421 -TargetTenant aro365827879 `
         -SourceClientId <guid> -TargetClientId <guid> -CreateMissingSites -IncludeLists
 
     # Delta pass (run as many times as you like)
-    .\Migrate-SharePointTenant.ps1 -SourceTenant dreamcenter -TargetTenant aro365827879 `
+    .\Migrate-SharePointTenant.ps1 -SourceTenant netorg15972421 -TargetTenant aro365827879 `
         -SourceClientId <guid> -TargetClientId <guid> -IncludeLists
 
     # Everything into the ONE existing /sites/DreamCenter site in Hope Center
-    .\Migrate-SharePointTenant.ps1 -SourceTenant dreamcenter -TargetTenant aro365827879 `
+    .\Migrate-SharePointTenant.ps1 -SourceTenant netorg15972421 -TargetTenant aro365827879 `
         -SourceClientId <guid> -TargetClientId <guid> -ConsolidateIntoOneSite -IncludeLists
 
     # Final cutover pass
-    .\Migrate-SharePointTenant.ps1 -SourceTenant dreamcenter -TargetTenant aro365827879 `
+    .\Migrate-SharePointTenant.ps1 -SourceTenant netorg15972421 -TargetTenant aro365827879 `
         -SourceClientId <guid> -TargetClientId <guid> -IncludeLists -MirrorDeletes
 
 .NOTES
@@ -564,7 +564,7 @@ function Convert-UpnDomain {
             return ($Upn -replace "@$([regex]::Escape($pair[0]))$", "@$($pair[1])")
         }
     }
-    # default: dreamcenter.onmicrosoft.com -> aro365827879.onmicrosoft.com
+    # default: netorg15972421.onmicrosoft.com -> aro365827879.onmicrosoft.com
     if ($Upn -like "*@$SourceTenant.onmicrosoft.com") {
         return $Upn -replace "@$SourceTenant\.onmicrosoft\.com$", "@$TargetTenant.onmicrosoft.com"
     }
