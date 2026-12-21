@@ -26,6 +26,7 @@ param(
     [string]$LibraryName  = 'Documents',                 # Library display name
     [string]$TargetFolder = 'Office Computer',           # Folder inside the library ('' = library root)
     [switch]$SkipExisting,                               # Skip files already uploaded with the same size
+    [switch]$CheckOnly,                                  # Only list names/paths SharePoint will reject, upload nothing
     [string]$LogPath      = (Join-Path $env:ProgramData ("LEK\GBC-Migration-{0:yyyyMMdd-HHmmss}.csv" -f (Get-Date)))
 )
 
@@ -159,16 +160,52 @@ $totalBytes = ($files | Measure-Object Length -Sum).Sum
 Write-Host ("{0} files, {1:N2} GB, {2} folders" -f @($files).Count, ($totalBytes / 1GB), @($dirs).Count) -ForegroundColor Cyan
 if ($enumErr) { Write-Warning "$($enumErr.Count) item(s) could not be read (permissions or path too long) - see log." }
 
-$TargetFolder = $TargetFolder.Trim('/')
-Confirm-Folder $TargetFolder
-foreach ($d in $dirs) {   # create empty folders too
-    $rel = $d.FullName.Substring($srcRoot.Length).TrimStart('\') -replace '\\', '/'
-    Confirm-Folder ((@($TargetFolder, $rel) | Where-Object { $_ }) -join '/')
+# ---------------- name check (SharePoint rules) ----------------
+$reserved = '^(\.lock|CON|PRN|AUX|NUL|COM\d|LPT\d|desktop\.ini)$'
+$bad = foreach ($it in @($dirs) + @($files)) {
+    $rel  = $it.FullName.Substring($srcRoot.Length).TrimStart('\')
+    $name = $it.Name
+    $why  = @()
+    if ($name -match '[\"\*:<>\?/\\\|]')            { $why += 'invalid character' }
+    if ($name -match '[ \.]$')                      { $why += 'ends with space or period' }
+    if ($name -match '^ ')                          { $why += 'starts with space' }
+    if ($name -match $reserved -or $name -match '_vti_') { $why += 'reserved name' }
+    if ($name -like '~$*' -and $it.PSIsContainer)   { $why += 'starts with ~$' }
+    if ($it.PSIsContainer -and -not $TargetFolder -and $rel -eq 'forms') { $why += 'reserved folder Forms at library root' }
+    $full = "$SitePath/Shared Documents/$TargetFolder/$($rel -replace '\\','/')"
+    if ($full.Length -gt 400)                       { $why += "path too long ($($full.Length) > 400)" }
+    if ($why) { [pscustomobject]@{ Type = $(if ($it.PSIsContainer) {'Folder'} else {'File'}); Path = $rel; Problem = ($why -join '; ') } }
 }
+if ($CheckOnly) {
+    $chk = $LogPath -replace '\.csv$', '-NameCheck.csv'
+    if ($bad) {
+        $bad | Format-Table -AutoSize -Wrap | Out-String -Width 220 | Write-Host
+        $bad | Export-Csv -LiteralPath $chk -NoTypeInformation -Encoding UTF8
+        Write-Host "$(@($bad).Count) problem name(s). List saved to $chk" -ForegroundColor Yellow
+    } else { Write-Host "No problem names found." -ForegroundColor Green }
+    return
+}
+if ($bad) { Write-Warning "$(@($bad).Count) file/folder name(s) SharePoint will reject - run with -CheckOnly to list them." }
 
-# ---------------- upload ----------------
 $results = New-Object System.Collections.Generic.List[object]
 foreach ($e in $enumErr) { $results.Add([pscustomobject]@{ Status = 'ReadError'; Path = $e.TargetObject; SizeMB = ''; Error = $e.Exception.Message }) }
+
+$TargetFolder = $TargetFolder.Trim('/')
+Confirm-Folder $TargetFolder          # if the top folder can't be made, stop here
+$folderFails = 0
+foreach ($d in $dirs) {   # create empty folders too; a bad folder is logged and skipped
+    $rel = $d.FullName.Substring($srcRoot.Length).TrimStart('\') -replace '\\', '/'
+    try {
+        Confirm-Folder ((@($TargetFolder, $rel) | Where-Object { $_ }) -join '/')
+    } catch {
+        $folderFails++
+        Write-Host "  FOLDER FAILED: $rel - $($_.Exception.Message)" -ForegroundColor Red
+        $results.Add([pscustomobject]@{ Status = 'FolderFailed'; Path = $rel; SizeMB = ''; Error = $_.Exception.Message })
+    }
+}
+if ($folderFails) { Write-Warning "$folderFails folder(s) could not be created; files inside them will fail and be listed in the log." }
+
+# ---------------- upload ----------------
 
 $chunkSize = 320KB * 32       # 10 MB, must be a multiple of 320 KB
 $i = 0; $doneBytes = 0
