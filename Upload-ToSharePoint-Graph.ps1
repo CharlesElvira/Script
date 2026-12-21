@@ -1,0 +1,212 @@
+﻿<#
+.SYNOPSIS
+  Copies a local folder (with subfolders) into a SharePoint document library using
+  Microsoft Graph and an Entra app registration with a client secret (app-only).
+  No modules needed. Windows PowerShell 5.1.
+
+  App registration needs Microsoft Graph APPLICATION permission
+  Sites.ReadWrite.All (or Sites.Selected + write on this site), with admin consent.
+
+.EXAMPLE
+  .\Upload-ToSharePoint-Graph.ps1 -TenantId "<tenant-id>" -ClientId "<app-id>"
+  # Prompts for the client secret. Re-run with -SkipExisting to resume.
+
+.EXAMPLE
+  Datto RMM component (runs as SYSTEM, no prompt possible). Create component variables:
+    TenantId, ClientId, ClientSecret (type: Password), SkipExisting (true/false, optional)
+  Datto exposes them as environment variables; the script reads them automatically.
+  The secret is never stored in this file or in the repository.
+#>
+param(
+    [string]$TenantId     = $env:TenantId,               # Directory (tenant) ID or aro365797529.onmicrosoft.com
+    [string]$ClientId     = $env:ClientId,               # Application (client) ID
+    [string]$Source       = 'E:\Office Computer',
+    [string]$SiteHost     = 'aro365797529.sharepoint.com',
+    [string]$SitePath     = '/sites/GBC-Administration',
+    [string]$LibraryName  = 'Documents',                 # Library display name
+    [string]$TargetFolder = 'Office Computer',           # Folder inside the library ('' = library root)
+    [switch]$SkipExisting,                               # Skip files already uploaded with the same size
+    [string]$LogPath      = (Join-Path $env:ProgramData ("LEK\GBC-Migration-{0:yyyyMMdd-HHmmss}.csv" -f (Get-Date)))
+)
+
+$ErrorActionPreference = 'Stop'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+if ($env:SkipExisting -eq 'true') { $SkipExisting = $true }
+if (-not $TenantId -or -not $ClientId) { throw "TenantId and ClientId are required (parameters or Datto variables)." }
+New-Item -ItemType Directory -Path (Split-Path $LogPath) -Force | Out-Null
+
+if ($env:ClientSecret) {
+    $ClientSecret = $env:ClientSecret                     # Datto RMM component variable
+} elseif ([Environment]::UserInteractive) {
+    $secure = Read-Host "Client secret value" -AsSecureString
+    $ClientSecret = [Runtime.InteropServices.Marshal]::PtrToStringAuto(
+                      [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure))
+} else {
+    throw "No client secret: set the ClientSecret component variable in Datto RMM."
+}
+
+# ---------------- helpers ----------------
+$script:token = $null
+$script:tokenTime = [datetime]::MinValue
+
+function Get-AuthHeader {
+    if (-not $script:token -or ((Get-Date) - $script:tokenTime).TotalMinutes -gt 45) {
+        $body = @{
+            client_id     = $ClientId
+            client_secret = $ClientSecret
+            scope         = 'https://graph.microsoft.com/.default'
+            grant_type    = 'client_credentials'
+        }
+        $r = Invoke-RestMethod -Method Post -Uri "https://login.microsoftonline.com/$TenantId/oauth2/v2.0/token" -Body $body
+        $script:token = $r.access_token
+        $script:tokenTime = Get-Date
+    }
+    @{ Authorization = "Bearer $script:token" }
+}
+
+function Get-StatusCode($err) {
+    try { [int]$err.Exception.Response.StatusCode } catch { 0 }
+}
+
+function Invoke-Graph {
+    param(
+        [string]$Method = 'GET',
+        [string]$Uri,
+        $Body,
+        [string]$ContentType = 'application/json; charset=utf-8',
+        [hashtable]$ExtraHeaders,
+        [switch]$NoAuth                                    # upload session URLs must NOT get a token
+    )
+    $full = if ($Uri -like 'https://*') { $Uri } else { "https://graph.microsoft.com/v1.0$Uri" }
+    if ($Body -is [string]) { $Body = [Text.Encoding]::UTF8.GetBytes($Body) }   # keep accents/unicode intact
+
+    for ($try = 1; $try -le 6; $try++) {
+        $h = if ($NoAuth) { @{} } else { Get-AuthHeader }
+        if ($ExtraHeaders) { foreach ($k in $ExtraHeaders.Keys) { $h[$k] = $ExtraHeaders[$k] } }
+        $p = @{ Method = $Method; Uri = $full; Headers = $h; UseBasicParsing = $true }
+        if ($null -ne $Body) { $p.Body = $Body; $p.ContentType = $ContentType }
+        try {
+            return Invoke-RestMethod @p
+        } catch {
+            $code = Get-StatusCode $_
+            if ($code -in 429, 500, 502, 503, 504 -and $try -lt 6) {
+                $wait = 5 * $try
+                try { $ra = $_.Exception.Response.Headers['Retry-After']; if ($ra) { $wait = [int]$ra } } catch {}
+                Write-Host "  Throttled/busy ($code), waiting $wait s..." -ForegroundColor DarkYellow
+                Start-Sleep -Seconds $wait
+                continue
+            }
+            throw
+        }
+    }
+}
+
+function ConvertTo-GraphPath([string]$path) {
+    (($path -split '/') | Where-Object { $_ } | ForEach-Object { [Uri]::EscapeDataString($_) }) -join '/'
+}
+
+$script:folders = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+function Confirm-Folder([string]$relPath) {
+    if (-not $relPath -or $script:folders.Contains($relPath)) { return }
+    $parent = if ($relPath.Contains('/')) { $relPath.Substring(0, $relPath.LastIndexOf('/')) } else { '' }
+    $name   = $relPath.Substring($relPath.LastIndexOf('/') + 1)
+    Confirm-Folder $parent
+    $uri = if ($parent) { "/drives/$driveId/root:/$(ConvertTo-GraphPath $parent):/children" } else { "/drives/$driveId/root/children" }
+    $body = @{ name = $name; folder = @{}; '@microsoft.graph.conflictBehavior' = 'fail' } | ConvertTo-Json
+    try { Invoke-Graph -Method Post -Uri $uri -Body $body | Out-Null }
+    catch { if ((Get-StatusCode $_) -ne 409) { throw } }   # 409 = already exists, fine
+    [void]$script:folders.Add($relPath)
+}
+
+# ---------------- find site + library ----------------
+Write-Host "Connecting to $SiteHost$SitePath ..." -ForegroundColor Cyan
+$site   = Invoke-Graph -Uri "/sites/${SiteHost}:${SitePath}"
+$drives = Invoke-Graph -Uri "/sites/$($site.id)/drives"
+$drive  = $drives.value | Where-Object { $_.name -eq $LibraryName } | Select-Object -First 1
+if (-not $drive) { throw "Library '$LibraryName' not found. Libraries on this site: $(($drives.value.name) -join ', ')" }
+$driveId = $drive.id
+Write-Host "Target: $($site.webUrl) / $LibraryName / $TargetFolder" -ForegroundColor Green
+
+# ---------------- gather source ----------------
+$srcRoot = (Resolve-Path -LiteralPath $Source).Path.TrimEnd('\')
+$enumErr = $null
+$files = Get-ChildItem -LiteralPath $srcRoot -Recurse -File -Force -ErrorAction SilentlyContinue -ErrorVariable enumErr |
+         Where-Object { $_.Name -notin 'desktop.ini', 'Thumbs.db' -and $_.Name -notlike '~$*' }
+$dirs  = Get-ChildItem -LiteralPath $srcRoot -Recurse -Directory -Force -ErrorAction SilentlyContinue |
+         Sort-Object { $_.FullName.Length }
+$totalBytes = ($files | Measure-Object Length -Sum).Sum
+Write-Host ("{0} files, {1:N2} GB, {2} folders" -f @($files).Count, ($totalBytes / 1GB), @($dirs).Count) -ForegroundColor Cyan
+if ($enumErr) { Write-Warning "$($enumErr.Count) item(s) could not be read (permissions or path too long) - see log." }
+
+$TargetFolder = $TargetFolder.Trim('/')
+Confirm-Folder $TargetFolder
+foreach ($d in $dirs) {   # create empty folders too
+    $rel = $d.FullName.Substring($srcRoot.Length).TrimStart('\') -replace '\\', '/'
+    Confirm-Folder ((@($TargetFolder, $rel) | Where-Object { $_ }) -join '/')
+}
+
+# ---------------- upload ----------------
+$results = New-Object System.Collections.Generic.List[object]
+foreach ($e in $enumErr) { $results.Add([pscustomobject]@{ Status = 'ReadError'; Path = $e.TargetObject; SizeMB = ''; Error = $e.Exception.Message }) }
+
+$chunkSize = 320KB * 32       # 10 MB, must be a multiple of 320 KB
+$i = 0; $doneBytes = 0
+foreach ($f in $files) {
+    $i++
+    $rel    = $f.FullName.Substring($srcRoot.Length).TrimStart('\') -replace '\\', '/'
+    $target = (@($TargetFolder, $rel) | Where-Object { $_ }) -join '/'
+    $enc    = ConvertTo-GraphPath $target
+    $pct    = if ($totalBytes) { [math]::Min(100, [int](100 * $doneBytes / $totalBytes)) } else { 100 }
+    Write-Progress -Activity "Uploading to SharePoint" -Status "$i / $(@($files).Count): $rel" -PercentComplete $pct
+
+    $status = 'Uploaded'; $errMsg = ''
+    try {
+        if ($SkipExisting) {
+            try {
+                $existing = Invoke-Graph -Uri "/drives/$driveId/root:/${enc}"
+                if ($existing.size -eq $f.Length) { $status = 'Skipped (exists)' }
+            } catch { if ((Get-StatusCode $_) -ne 404) { throw } }
+        }
+
+        if ($status -eq 'Uploaded') {
+            $fsi = @{
+                createdDateTime      = $f.CreationTimeUtc.ToString('yyyy-MM-ddTHH:mm:ssZ')
+                lastModifiedDateTime = $f.LastWriteTimeUtc.ToString('yyyy-MM-ddTHH:mm:ssZ')
+            }
+            if ($f.Length -le 4MB) {
+                $bytes = [IO.File]::ReadAllBytes($f.FullName)
+                $item  = Invoke-Graph -Method Put -Uri "/drives/$driveId/root:/${enc}:/content" -Body $bytes -ContentType 'application/octet-stream'
+                Invoke-Graph -Method Patch -Uri "/drives/$driveId/items/$($item.id)" -Body (@{ fileSystemInfo = $fsi } | ConvertTo-Json) | Out-Null
+            } else {
+                $sessBody = @{ item = @{ '@microsoft.graph.conflictBehavior' = 'replace'; fileSystemInfo = $fsi } } | ConvertTo-Json -Depth 5
+                $sess = Invoke-Graph -Method Post -Uri "/drives/$driveId/root:/${enc}:/createUploadSession" -Body $sessBody
+                $fs = [IO.File]::OpenRead($f.FullName)
+                try {
+                    $buffer = New-Object byte[] $chunkSize
+                    $pos = 0; $len = $f.Length
+                    while ($pos -lt $len) {
+                        $n = $fs.Read($buffer, 0, $chunkSize)
+                        if ($n -eq $chunkSize) { $data = $buffer } else { $data = New-Object byte[] $n; [Array]::Copy($buffer, $data, $n) }
+                        Invoke-Graph -Method Put -Uri $sess.uploadUrl -Body $data -ContentType 'application/octet-stream' -NoAuth `
+                            -ExtraHeaders @{ 'Content-Range' = "bytes $pos-$($pos + $n - 1)/$len" } | Out-Null
+                        $pos += $n
+                    }
+                } finally { $fs.Close() }
+            }
+        }
+    } catch {
+        $status = 'Failed'
+        $errMsg = $_.Exception.Message
+        Write-Host "  FAILED: $rel - $errMsg" -ForegroundColor Red
+    }
+    $doneBytes += $f.Length
+    $results.Add([pscustomobject]@{ Status = $status; Path = $rel; SizeMB = [math]::Round($f.Length / 1MB, 2); Error = $errMsg })
+}
+Write-Progress -Activity "Uploading to SharePoint" -Completed
+
+$results | Export-Csv -LiteralPath $LogPath -NoTypeInformation -Encoding UTF8
+$ClientSecret = $null
+$results | Group-Object Status | Format-Table Name, Count -AutoSize
+Write-Host "Log: $LogPath" -ForegroundColor Cyan
+Write-Host "Re-run with -SkipExisting to retry only what failed or is missing." -ForegroundColor Cyan
