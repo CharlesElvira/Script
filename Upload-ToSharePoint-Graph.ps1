@@ -33,17 +33,25 @@ $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 if ($env:SkipExisting -eq 'true') { $SkipExisting = $true }
-if (-not $TenantId -or -not $ClientId) { throw "TenantId and ClientId are required (parameters or Datto variables)." }
+$interactive = [Environment]::UserInteractive -and ($env:USERNAME -ne "$env:COMPUTERNAME$")
+if (-not $TenantId) {
+    if ($interactive) { $TenantId = (Read-Host "Directory (tenant) ID").Trim() }
+    else { throw "TenantId not provided: add a component variable named TenantId in Datto RMM." }
+}
+if (-not $ClientId) {
+    if ($interactive) { $ClientId = (Read-Host "Application (client) ID").Trim() }
+    else { throw "ClientId not provided: add a component variable named ClientId in Datto RMM." }
+}
 New-Item -ItemType Directory -Path (Split-Path $LogPath) -Force | Out-Null
 
 if ($env:ClientSecret) {
     $ClientSecret = $env:ClientSecret                     # Datto RMM component variable
-} elseif ([Environment]::UserInteractive) {
+} elseif ($interactive) {
     $secure = Read-Host "Client secret value" -AsSecureString
     $ClientSecret = [Runtime.InteropServices.Marshal]::PtrToStringAuto(
                       [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure))
 } else {
-    throw "No client secret: set the ClientSecret component variable in Datto RMM."
+    throw "ClientSecret not provided: add a component variable named ClientSecret (type Password) in Datto RMM."
 }
 
 # ---------------- helpers ----------------
