@@ -123,6 +123,14 @@ function Invoke-Graph {
     }
 }
 
+# SharePoint reserves the folder name "Forms" (list forms folder) - upload such folders as "Forms_"
+function Get-SafePath([string]$path, [switch]$IsFile) {
+    $parts = $path -split '/'
+    $last  = if ($IsFile) { $parts.Count - 2 } else { $parts.Count - 1 }
+    for ($k = 0; $k -le $last; $k++) { if ($parts[$k] -eq 'forms') { $parts[$k] = $parts[$k] + '_' } }
+    $parts -join '/'
+}
+
 function ConvertTo-GraphPath([string]$path) {
     (($path -split '/') | Where-Object { $_ } | ForEach-Object { [Uri]::EscapeDataString($_) }) -join '/'
 }
@@ -171,7 +179,7 @@ $bad = foreach ($it in @($dirs) + @($files)) {
     if ($name -match '^ ')                          { $why += 'starts with space' }
     if ($name -match $reserved -or $name -match '_vti_') { $why += 'reserved name' }
     if ($name -like '~$*' -and $it.PSIsContainer)   { $why += 'starts with ~$' }
-    if ($it.PSIsContainer -and -not $TargetFolder -and $rel -eq 'forms') { $why += 'reserved folder Forms at library root' }
+    if ($it.PSIsContainer -and $name -eq 'forms') { $why += 'reserved folder name Forms - will upload as Forms_' }
     $full = "$SitePath/Shared Documents/$TargetFolder/$($rel -replace '\\','/')"
     if ($full.Length -gt 400)                       { $why += "path too long ($($full.Length) > 400)" }
     if ($why) { [pscustomobject]@{ Type = $(if ($it.PSIsContainer) {'Folder'} else {'File'}); Path = $rel; Problem = ($why -join '; ') } }
@@ -196,7 +204,7 @@ $folderFails = 0
 foreach ($d in $dirs) {   # create empty folders too; a bad folder is logged and skipped
     $rel = $d.FullName.Substring($srcRoot.Length).TrimStart('\') -replace '\\', '/'
     try {
-        Confirm-Folder ((@($TargetFolder, $rel) | Where-Object { $_ }) -join '/')
+        Confirm-Folder (Get-SafePath ((@($TargetFolder, $rel) | Where-Object { $_ }) -join '/'))
     } catch {
         $folderFails++
         Write-Host "  FOLDER FAILED: $rel - $($_.Exception.Message)" -ForegroundColor Red
@@ -212,7 +220,7 @@ $i = 0; $doneBytes = 0
 foreach ($f in $files) {
     $i++
     $rel    = $f.FullName.Substring($srcRoot.Length).TrimStart('\') -replace '\\', '/'
-    $target = (@($TargetFolder, $rel) | Where-Object { $_ }) -join '/'
+    $target = Get-SafePath ((@($TargetFolder, $rel) | Where-Object { $_ }) -join '/') -IsFile
     $enc    = ConvertTo-GraphPath $target
     $pct    = if ($totalBytes) { [math]::Min(100, [int](100 * $doneBytes / $totalBytes)) } else { 100 }
     Write-Progress -Activity "Uploading to SharePoint" -Status "$i / $(@($files).Count): $rel" -PercentComplete $pct
