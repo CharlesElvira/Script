@@ -66,7 +66,11 @@ function Get-AuthHeader {
             scope         = 'https://graph.microsoft.com/.default'
             grant_type    = 'client_credentials'
         }
-        $r = Invoke-RestMethod -Method Post -Uri "https://login.microsoftonline.com/$TenantId/oauth2/v2.0/token" -Body $body
+        try {
+            $r = Invoke-RestMethod -Method Post -Uri "https://login.microsoftonline.com/$TenantId/oauth2/v2.0/token" -Body $body
+        } catch {
+            throw "Sign-in to tenant '$TenantId' failed: $($_.ErrorDetails.Message)"
+        }
         $script:token = $r.access_token
         $script:tokenTime = Get-Date
     }
@@ -74,6 +78,7 @@ function Get-AuthHeader {
 }
 
 function Get-StatusCode($err) {
+    try { if ($err.Exception.Data['StatusCode']) { return [int]$err.Exception.Data['StatusCode'] } } catch {}
     try { [int]$err.Exception.Response.StatusCode } catch { 0 }
 }
 
@@ -105,7 +110,14 @@ function Invoke-Graph {
                 Start-Sleep -Seconds $wait
                 continue
             }
-            throw
+            $detail = $_.ErrorDetails.Message
+            if (-not $detail) {
+                try { $sr = New-Object IO.StreamReader($_.Exception.Response.GetResponseStream()); $detail = $sr.ReadToEnd() } catch {}
+            }
+            try { $j = $detail | ConvertFrom-Json; if ($j.error.message) { $detail = "$($j.error.code): $($j.error.message)" } } catch {}
+            $ex = New-Object System.Exception("Graph $Method $full -> HTTP $code. $detail", $_.Exception)
+            $ex.Data['StatusCode'] = $code
+            throw $ex
         }
     }
 }
