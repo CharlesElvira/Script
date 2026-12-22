@@ -10,6 +10,7 @@
 .EXAMPLE
   .\Upload-ToSharePoint-Graph.ps1 -TenantId "<tenant-id>" -ClientId "<app-id>"
   # Prompts for the client secret. Re-run with -SkipExisting to resume.
+  # -Threads 4 (default) uploads 4 files at once; 1 = one at a time.
 
 .EXAMPLE
   Datto RMM component (runs as SYSTEM, no prompt possible). Create component variables:
@@ -27,11 +28,14 @@ param(
     [string]$TargetFolder = 'Office Computer',           # Folder inside the library ('' = library root)
     [switch]$SkipExisting,                               # Skip files already uploaded with the same size
     [switch]$CheckOnly,                                  # Only list names/paths SharePoint will reject, upload nothing
+    [ValidateRange(1,16)] [int]$Threads = $(if ($env:Threads) { [int]$env:Threads } else { 4 }),  # files uploaded at the same time
     [string]$LogPath      = (Join-Path $env:ProgramData ("LEK\GBC-Migration-{0:yyyyMMdd-HHmmss}.csv" -f (Get-Date)))
 )
 
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+[Net.ServicePointManager]::DefaultConnectionLimit = 64     # .NET default is 2 per host, which would cap the threads
+[Net.ServicePointManager]::Expect100Continue = $false
 
 if ($env:SkipExisting -eq 'true') { $SkipExisting = $true }
 $interactive = [Environment]::UserInteractive -and ($env:USERNAME -ne "$env:COMPUTERNAME$")
@@ -55,27 +59,26 @@ if ($env:ClientSecret) {
     throw "ClientSecret not provided: add a component variable named ClientSecret (type Password) in Datto RMM."
 }
 
-# ---------------- helpers ----------------
-$script:token = $null
-$script:tokenTime = [datetime]::MinValue
-
+# ---------------- helpers (shared with the worker threads) ----------------
+$Helpers = {
 function Get-AuthHeader {
-    if (-not $script:token -or ((Get-Date) - $script:tokenTime).TotalMinutes -gt 45) {
+    $c = $global:GbcCfg
+    if (-not $global:GbcTok -or ((Get-Date) - $global:GbcTokTime).TotalMinutes -gt 45) {
         $body = @{
-            client_id     = $ClientId
-            client_secret = $ClientSecret
+            client_id     = $c.ClientId
+            client_secret = $c.ClientSecret
             scope         = 'https://graph.microsoft.com/.default'
             grant_type    = 'client_credentials'
         }
         try {
-            $r = Invoke-RestMethod -Method Post -Uri "https://login.microsoftonline.com/$TenantId/oauth2/v2.0/token" -Body $body
+            $r = Invoke-RestMethod -Method Post -Uri "https://login.microsoftonline.com/$($c.TenantId)/oauth2/v2.0/token" -Body $body
         } catch {
-            throw "Sign-in to tenant '$TenantId' failed: $($_.ErrorDetails.Message)"
+            throw "Sign-in to tenant '$($c.TenantId)' failed: $($_.ErrorDetails.Message)"
         }
-        $script:token = $r.access_token
-        $script:tokenTime = Get-Date
+        $global:GbcTok = $r.access_token
+        $global:GbcTokTime = Get-Date
     }
-    @{ Authorization = "Bearer $script:token" }
+    @{ Authorization = "Bearer $global:GbcTok" }
 }
 
 function Get-StatusCode($err) {
@@ -95,7 +98,7 @@ function Invoke-Graph {
     $full = if ($Uri -like 'https://*') { $Uri } else { "https://graph.microsoft.com/v1.0$Uri" }
     if ($Body -is [string]) { $Body = [Text.Encoding]::UTF8.GetBytes($Body) }   # keep accents/unicode intact
 
-    for ($try = 1; $try -le 6; $try++) {
+    for ($try = 1; $try -le 8; $try++) {
         $h = if ($NoAuth) { @{} } else { Get-AuthHeader }
         if ($ExtraHeaders) { foreach ($k in $ExtraHeaders.Keys) { $h[$k] = $ExtraHeaders[$k] } }
         $p = @{ Method = $Method; Uri = $full; Headers = $h; UseBasicParsing = $true }
@@ -104,10 +107,11 @@ function Invoke-Graph {
             return Invoke-RestMethod @p
         } catch {
             $code = Get-StatusCode $_
-            if ($code -in 429, 500, 502, 503, 504 -and $try -lt 6) {
+            if ($code -in 429, 500, 502, 503, 504 -and $try -lt 8) {
                 $wait = 5 * $try
                 try { $ra = $_.Exception.Response.Headers['Retry-After']; if ($ra) { $wait = [int]$ra } } catch {}
-                Write-Host "  Throttled/busy ($code), waiting $wait s..." -ForegroundColor DarkYellow
+                $global:GbcThrottled++
+                if ($global:GbcCfg.Verbose) { Write-Host "  Throttled/busy ($code), waiting $wait s..." -ForegroundColor DarkYellow }
                 Start-Sleep -Seconds $wait
                 continue
             }
@@ -122,6 +126,66 @@ function Invoke-Graph {
         }
     }
 }
+
+# Uploads one file; returns @{ Status; Error }
+function Send-OneFile($job) {
+    $driveId = $job.DriveId; $enc = $job.Enc
+    $status = 'Uploaded'; $errMsg = ''
+    try {
+        if ($job.SkipExisting) {
+            try {
+                $existing = Invoke-Graph -Uri "/drives/$driveId/root:/${enc}"
+                if ($existing.size -eq $job.Length) { $status = 'Skipped (exists)' }
+            } catch { if ((Get-StatusCode $_) -ne 404) { throw } }
+        }
+        if ($status -eq 'Uploaded') {
+            $fsi = @{ createdDateTime = $job.Created; lastModifiedDateTime = $job.Modified }
+            $item = $null
+            if ($job.Length -le 4MB) {
+                $bytes = [IO.File]::ReadAllBytes($job.FullName)
+                $item  = Invoke-Graph -Method Put -Uri "/drives/$driveId/root:/${enc}:/content" -Body $bytes -ContentType 'application/octet-stream'
+            } else {
+                # Start the session WITHOUT fileSystemInfo (Graph rejects it here with 400); dates are set after upload
+                $sessBody = @{ item = @{ '@microsoft.graph.conflictBehavior' = 'replace' } } | ConvertTo-Json -Depth 5
+                try {
+                    $sess = Invoke-Graph -Method Post -Uri "/drives/$driveId/root:/${enc}:/createUploadSession" -Body $sessBody
+                } catch {
+                    if ((Get-StatusCode $_) -ne 400) { throw }
+                    $sess = Invoke-Graph -Method Post -Uri "/drives/$driveId/root:/${enc}:/createUploadSession" -Body '{}'
+                }
+                $chunkSize = 320KB * 32       # 10 MB, must be a multiple of 320 KB
+                $fs = [IO.File]::OpenRead($job.FullName)
+                try {
+                    $buffer = New-Object byte[] $chunkSize
+                    $pos = 0; $len = $job.Length
+                    while ($pos -lt $len) {
+                        $n = $fs.Read($buffer, 0, $chunkSize)
+                        if ($n -eq $chunkSize) { $data = $buffer } else { $data = New-Object byte[] $n; [Array]::Copy($buffer, $data, $n) }
+                        $resp = Invoke-Graph -Method Put -Uri $sess.uploadUrl -Body $data -ContentType 'application/octet-stream' -NoAuth `
+                            -ExtraHeaders @{ 'Content-Range' = "bytes $pos-$($pos + $n - 1)/$len" }
+                        $pos += $n
+                    }
+                    if ($resp.id) { $item = $resp }
+                } finally { $fs.Close() }
+            }
+            # Keep original dates - never fails the file
+            try {
+                if (-not $item.id) { $item = Invoke-Graph -Uri "/drives/$driveId/root:/${enc}" }
+                Invoke-Graph -Method Patch -Uri "/drives/$driveId/items/$($item.id)" -Body (@{ fileSystemInfo = $fsi } | ConvertTo-Json) | Out-Null
+            } catch {
+                $status = 'Uploaded (dates not kept)'; $errMsg = $_.Exception.Message
+            }
+        }
+    } catch {
+        $status = 'Failed'; $errMsg = $_.Exception.Message
+    }
+    [pscustomobject]@{ Status = $status; Error = $errMsg }
+}
+}   # end $Helpers
+
+. $Helpers
+$global:GbcCfg = @{ TenantId = $TenantId; ClientId = $ClientId; ClientSecret = $ClientSecret; Verbose = $true }
+$global:GbcThrottled = 0
 
 # SharePoint reserves the folder name "Forms" (list forms folder) - upload such folders as "Forms_"
 function Get-SafePath([string]$path, [switch]$IsFile) {
@@ -213,87 +277,75 @@ foreach ($d in $dirs) {   # create empty folders too; a bad folder is logged and
 }
 if ($folderFails) { Write-Warning "$folderFails folder(s) could not be created; files inside them will fail and be listed in the log." }
 
-# ---------------- upload ----------------
+# ---------------- upload (parallel) ----------------
+$workerScript = [scriptblock]::Create(@"
+param(`$cfg, `$job)
+`$ErrorActionPreference = 'Stop'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+[Net.ServicePointManager]::DefaultConnectionLimit = 64
+[Net.ServicePointManager]::Expect100Continue = `$false
+`$global:GbcCfg = `$cfg
+$($Helpers.ToString())
+Send-OneFile `$job
+"@)
+$cfgW = @{ TenantId = $TenantId; ClientId = $ClientId; ClientSecret = $ClientSecret; Verbose = $false }
+$pool = [runspacefactory]::CreateRunspacePool(1, $Threads)
+$pool.Open()
+Write-Host "Uploading with $Threads thread(s)..." -ForegroundColor Cyan
 
-$chunkSize = 320KB * 32       # 10 MB, must be a multiple of 320 KB
 $i = 0; $doneBytes = 0
 $cnt = @{ Uploaded = 0; Skipped = 0; Failed = 0 }
 $lastReport = Get-Date
 $fileCount = @($files).Count
+$running = New-Object System.Collections.Generic.List[object]
+
+function Receive-Done([switch]$All) {
+    do {
+        $finished = @($running | Where-Object { $_.Handle.IsCompleted })
+        foreach ($w in $finished) {
+            $r = $null
+            try { $r = $w.PS.EndInvoke($w.Handle) | Select-Object -Last 1 } catch { }
+            if (-not $r) {
+                $msg = if ($w.PS.Streams.Error.Count) { $w.PS.Streams.Error[0].ToString() } else { 'worker returned nothing' }
+                $r = [pscustomobject]@{ Status = 'Failed'; Error = $msg }
+            }
+            $w.PS.Dispose(); [void]$running.Remove($w)
+            $script:i++; $script:doneBytes += $w.Length
+            $results.Add([pscustomobject]@{ Status = $r.Status; Path = $w.Rel; SizeMB = [math]::Round($w.Length / 1MB, 2); Error = $r.Error })
+            if ($r.Status -like 'Uploaded*') { $cnt.Uploaded++ } elseif ($r.Status -like 'Skipped*') { $cnt.Skipped++ } else {
+                $cnt.Failed++; Write-Host "  FAILED: $($w.Rel) - $($r.Error)" -ForegroundColor Red }
+            if ($script:i % 100 -eq 0 -or ((Get-Date) - $script:lastReport).TotalMinutes -ge 2 -or $script:i -eq $fileCount) {
+                Write-Host ("[{0:HH:mm}] {1}/{2} files, {3:N1} of {4:N1} GB - uploaded {5}, skipped {6}, failed {7}" -f (Get-Date), $script:i, $fileCount, ($script:doneBytes/1GB), ($totalBytes/1GB), $cnt.Uploaded, $cnt.Skipped, $cnt.Failed)
+                $script:lastReport = Get-Date
+            }
+            $pct = if ($totalBytes) { [math]::Min(100, [int](100 * $script:doneBytes / $totalBytes)) } else { 100 }
+            Write-Progress -Activity "Uploading to SharePoint ($Threads threads)" -Status "$($script:i) / $fileCount" -PercentComplete $pct
+        }
+        if ($All -and $running.Count) { Start-Sleep -Milliseconds 200 }
+    } while ($All -and $running.Count)
+}
+
 foreach ($f in $files) {
-    $i++
+    while ($running.Count -ge $Threads) { Receive-Done; if ($running.Count -ge $Threads) { Start-Sleep -Milliseconds 100 } }
     $rel    = $f.FullName.Substring($srcRoot.Length).TrimStart('\') -replace '\\', '/'
     $target = Get-SafePath ((@($TargetFolder, $rel) | Where-Object { $_ }) -join '/') -IsFile
-    $enc    = ConvertTo-GraphPath $target
-    $pct    = if ($totalBytes) { [math]::Min(100, [int](100 * $doneBytes / $totalBytes)) } else { 100 }
-    Write-Progress -Activity "Uploading to SharePoint" -Status "$i / $(@($files).Count): $rel" -PercentComplete $pct
-
-    $status = 'Uploaded'; $errMsg = ''
-    try {
-        if ($SkipExisting) {
-            try {
-                $existing = Invoke-Graph -Uri "/drives/$driveId/root:/${enc}"
-                if ($existing.size -eq $f.Length) { $status = 'Skipped (exists)' }
-            } catch { if ((Get-StatusCode $_) -ne 404) { throw } }
-        }
-
-        if ($status -eq 'Uploaded') {
-            $fsi = @{
-                createdDateTime      = $f.CreationTimeUtc.ToString('yyyy-MM-ddTHH:mm:ssZ')
-                lastModifiedDateTime = $f.LastWriteTimeUtc.ToString('yyyy-MM-ddTHH:mm:ssZ')
-            }
-            $item = $null
-            if ($f.Length -le 4MB) {
-                $bytes = [IO.File]::ReadAllBytes($f.FullName)
-                $item  = Invoke-Graph -Method Put -Uri "/drives/$driveId/root:/${enc}:/content" -Body $bytes -ContentType 'application/octet-stream'
-            } else {
-                # Start the session WITHOUT fileSystemInfo (Graph rejects it here with 400); dates are set after upload
-                $sessBody = @{ item = @{ '@microsoft.graph.conflictBehavior' = 'replace' } } | ConvertTo-Json -Depth 5
-                try {
-                    $sess = Invoke-Graph -Method Post -Uri "/drives/$driveId/root:/${enc}:/createUploadSession" -Body $sessBody
-                } catch {
-                    if ((Get-StatusCode $_) -ne 400) { throw }
-                    $sess = Invoke-Graph -Method Post -Uri "/drives/$driveId/root:/${enc}:/createUploadSession" -Body '{}'
-                }
-                $fs = [IO.File]::OpenRead($f.FullName)
-                try {
-                    $buffer = New-Object byte[] $chunkSize
-                    $pos = 0; $len = $f.Length
-                    while ($pos -lt $len) {
-                        $n = $fs.Read($buffer, 0, $chunkSize)
-                        if ($n -eq $chunkSize) { $data = $buffer } else { $data = New-Object byte[] $n; [Array]::Copy($buffer, $data, $n) }
-                        $resp = Invoke-Graph -Method Put -Uri $sess.uploadUrl -Body $data -ContentType 'application/octet-stream' -NoAuth `
-                            -ExtraHeaders @{ 'Content-Range' = "bytes $pos-$($pos + $n - 1)/$len" }
-                        $pos += $n
-                    }
-                    if ($resp.id) { $item = $resp }
-                } finally { $fs.Close() }
-            }
-            # Keep original dates - never fails the file
-            try {
-                if (-not $item.id) { $item = Invoke-Graph -Uri "/drives/$driveId/root:/${enc}" }
-                Invoke-Graph -Method Patch -Uri "/drives/$driveId/items/$($item.id)" -Body (@{ fileSystemInfo = $fsi } | ConvertTo-Json) | Out-Null
-            } catch {
-                $status = 'Uploaded (dates not kept)'; $errMsg = $_.Exception.Message
-            }
-        }
-    } catch {
-        $status = 'Failed'
-        $errMsg = $_.Exception.Message
-        Write-Host "  FAILED: $rel - $errMsg" -ForegroundColor Red
+    $job = @{
+        FullName = $f.FullName; Length = $f.Length; DriveId = $driveId; Enc = (ConvertTo-GraphPath $target)
+        SkipExisting = [bool]$SkipExisting
+        Created  = $f.CreationTimeUtc.ToString('yyyy-MM-ddTHH:mm:ssZ')
+        Modified = $f.LastWriteTimeUtc.ToString('yyyy-MM-ddTHH:mm:ssZ')
     }
-    $doneBytes += $f.Length
-    $results.Add([pscustomobject]@{ Status = $status; Path = $rel; SizeMB = [math]::Round($f.Length / 1MB, 2); Error = $errMsg })
-    if ($status -like 'Uploaded*') { $cnt.Uploaded++ } elseif ($status -like 'Skipped*') { $cnt.Skipped++ } else { $cnt.Failed++ }
-    if ($i % 100 -eq 0 -or ((Get-Date) - $lastReport).TotalMinutes -ge 2 -or $i -eq $fileCount) {
-        Write-Host ("[{0:HH:mm}] {1}/{2} files, {3:N1} of {4:N1} GB - uploaded {5}, skipped {6}, failed {7}" -f (Get-Date), $i, $fileCount, ($doneBytes/1GB), ($totalBytes/1GB), $cnt.Uploaded, $cnt.Skipped, $cnt.Failed)
-        $lastReport = Get-Date
-    }
+    $ps = [powershell]::Create(); $ps.RunspacePool = $pool
+    [void]$ps.AddScript($workerScript).AddArgument($cfgW).AddArgument($job)
+    $running.Add([pscustomobject]@{ PS = $ps; Handle = $ps.BeginInvoke(); Rel = $rel; Length = $f.Length })
 }
+Receive-Done -All
+$pool.Close(); $pool.Dispose()
 Write-Progress -Activity "Uploading to SharePoint" -Completed
 
 $results | Export-Csv -LiteralPath $LogPath -NoTypeInformation -Encoding UTF8
-$ClientSecret = $null
-$results | Group-Object Status | Format-Table Name, Count -AutoSize
+$ClientSecret = $null; $cfgW = $null; $global:GbcCfg = $null
+Write-Host "`nSummary:" -ForegroundColor Cyan
+$results | Group-Object Status | Sort-Object Count -Descending | ForEach-Object { Write-Host ("  {0,-28} {1}" -f $_.Name, $_.Count) }
 Write-Host "Log: $LogPath" -ForegroundColor Cyan
 Write-Host "Re-run with -SkipExisting to retry only what failed or is missing." -ForegroundColor Cyan
