@@ -217,6 +217,9 @@ if ($folderFails) { Write-Warning "$folderFails folder(s) could not be created; 
 
 $chunkSize = 320KB * 32       # 10 MB, must be a multiple of 320 KB
 $i = 0; $doneBytes = 0
+$cnt = @{ Uploaded = 0; Skipped = 0; Failed = 0 }
+$lastReport = Get-Date
+$fileCount = @($files).Count
 foreach ($f in $files) {
     $i++
     $rel    = $f.FullName.Substring($srcRoot.Length).TrimStart('\') -replace '\\', '/'
@@ -281,6 +284,11 @@ foreach ($f in $files) {
     }
     $doneBytes += $f.Length
     $results.Add([pscustomobject]@{ Status = $status; Path = $rel; SizeMB = [math]::Round($f.Length / 1MB, 2); Error = $errMsg })
+    if ($status -like 'Uploaded*') { $cnt.Uploaded++ } elseif ($status -like 'Skipped*') { $cnt.Skipped++ } else { $cnt.Failed++ }
+    if ($i % 100 -eq 0 -or ((Get-Date) - $lastReport).TotalMinutes -ge 2 -or $i -eq $fileCount) {
+        Write-Host ("[{0:HH:mm}] {1}/{2} files, {3:N1} of {4:N1} GB - uploaded {5}, skipped {6}, failed {7}" -f (Get-Date), $i, $fileCount, ($doneBytes/1GB), ($totalBytes/1GB), $cnt.Uploaded, $cnt.Skipped, $cnt.Failed)
+        $lastReport = Get-Date
+    }
 }
 Write-Progress -Activity "Uploading to SharePoint" -Completed
 
