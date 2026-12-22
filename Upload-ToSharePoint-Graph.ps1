@@ -239,13 +239,19 @@ foreach ($f in $files) {
                 createdDateTime      = $f.CreationTimeUtc.ToString('yyyy-MM-ddTHH:mm:ssZ')
                 lastModifiedDateTime = $f.LastWriteTimeUtc.ToString('yyyy-MM-ddTHH:mm:ssZ')
             }
+            $item = $null
             if ($f.Length -le 4MB) {
                 $bytes = [IO.File]::ReadAllBytes($f.FullName)
                 $item  = Invoke-Graph -Method Put -Uri "/drives/$driveId/root:/${enc}:/content" -Body $bytes -ContentType 'application/octet-stream'
-                Invoke-Graph -Method Patch -Uri "/drives/$driveId/items/$($item.id)" -Body (@{ fileSystemInfo = $fsi } | ConvertTo-Json) | Out-Null
             } else {
-                $sessBody = @{ item = @{ '@microsoft.graph.conflictBehavior' = 'replace'; fileSystemInfo = $fsi } } | ConvertTo-Json -Depth 5
-                $sess = Invoke-Graph -Method Post -Uri "/drives/$driveId/root:/${enc}:/createUploadSession" -Body $sessBody
+                # Start the session WITHOUT fileSystemInfo (Graph rejects it here with 400); dates are set after upload
+                $sessBody = @{ item = @{ '@microsoft.graph.conflictBehavior' = 'replace' } } | ConvertTo-Json -Depth 5
+                try {
+                    $sess = Invoke-Graph -Method Post -Uri "/drives/$driveId/root:/${enc}:/createUploadSession" -Body $sessBody
+                } catch {
+                    if ((Get-StatusCode $_) -ne 400) { throw }
+                    $sess = Invoke-Graph -Method Post -Uri "/drives/$driveId/root:/${enc}:/createUploadSession" -Body '{}'
+                }
                 $fs = [IO.File]::OpenRead($f.FullName)
                 try {
                     $buffer = New-Object byte[] $chunkSize
@@ -253,11 +259,19 @@ foreach ($f in $files) {
                     while ($pos -lt $len) {
                         $n = $fs.Read($buffer, 0, $chunkSize)
                         if ($n -eq $chunkSize) { $data = $buffer } else { $data = New-Object byte[] $n; [Array]::Copy($buffer, $data, $n) }
-                        Invoke-Graph -Method Put -Uri $sess.uploadUrl -Body $data -ContentType 'application/octet-stream' -NoAuth `
-                            -ExtraHeaders @{ 'Content-Range' = "bytes $pos-$($pos + $n - 1)/$len" } | Out-Null
+                        $resp = Invoke-Graph -Method Put -Uri $sess.uploadUrl -Body $data -ContentType 'application/octet-stream' -NoAuth `
+                            -ExtraHeaders @{ 'Content-Range' = "bytes $pos-$($pos + $n - 1)/$len" }
                         $pos += $n
                     }
+                    if ($resp.id) { $item = $resp }
                 } finally { $fs.Close() }
+            }
+            # Keep original dates - never fails the file
+            try {
+                if (-not $item.id) { $item = Invoke-Graph -Uri "/drives/$driveId/root:/${enc}" }
+                Invoke-Graph -Method Patch -Uri "/drives/$driveId/items/$($item.id)" -Body (@{ fileSystemInfo = $fsi } | ConvertTo-Json) | Out-Null
+            } catch {
+                $status = 'Uploaded (dates not kept)'; $errMsg = $_.Exception.Message
             }
         }
     } catch {
